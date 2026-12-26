@@ -1,0 +1,1850 @@
+A. Your directly assigned files — 9
+Priority 1 — Study thoroughly
+#	File	Exact path inside DataGhor
+1	scanner.py	backend/app/features/catalog_consent/scanner.py
+import re
+from uuid import UUID, uuid4
+
+from sqlalchemy import MetaData, Table, create_engine, inspect, select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.contracts import Category, ScanFinding
+from app.core.db import engine
+from app.core.demo import COMPANY_ID
+from app.features.catalog_consent.models import Finding, ScannerFixture
+
+
+def classify(column: str, values: list) -> tuple[tuple[str, ...], Category]:
+    label = column.lower()
+    samples = [str(value).strip()[:100] for value in values if value is not None]
+    indicators = []
+    if re.search(r"(^|_)(nid|national_id)(_|$)", label) or any(
+        re.fullmatch(r"(?:\d{10}|\d{13}|\d{17})", sample) for sample in samples
+    ):
+        indicators.append("nid_candidate")
+    if any(re.fullmatch(r"\+8801\d{9}", sample) for sample in samples):
+        indicators.append("bangladesh_mobile")
+    if re.search(r"(diagnos|patient|medical|health|prescription)", label) or any(
+        re.search(r"\b(diabetes|asthma|diagnosis|prescription)\b", sample, re.I)
+        for sample in samples
+    ):
+        indicators.append("medical_data")
+    if re.search(r"(bank|iban|routing_number|card_number)", label):
+        indicators.append("bank_data")
+    if any(indicator in indicators for indicator in ("nid_candidate", "medical_data", "bank_data")):
+        return tuple(indicators), Category.RESTRICTED
+    if indicators or re.search(r"(phone|mobile|email|address|full_name)", label):
+        return tuple(indicators or ["contact_column"]), Category.CONFIDENTIAL
+    if label.startswith("public_"):
+        return ("public_label",), Category.PUBLIC
+    return ("metadata_only",), Category.INTERNAL
+
+
+def source_for(company_id: UUID) -> tuple[Engine, str, str | None, bool]:
+    if settings().demo_mode and company_id == COMPANY_ID:
+        return engine("main"), "public", ScannerFixture.__tablename__, False
+    connection = settings().scan_connections.get(str(company_id))
+    if connection is None:
+        raise LookupError("No read-only PostgreSQL source is configured for this company.")
+    return create_engine(
+        connection.dsn.get_secret_value(),
+        connect_args={"connect_timeout": 4},
+        hide_parameters=True,
+    ), connection.schema_name, connection.table_name, True
+
+
+def scan(company_id: UUID, db: Session) -> int:
+    source, schema, selected_table, dispose = source_for(company_id)
+    discoveries = []
+    try:
+        with source.connect() as connection, connection.begin():
+            connection.execute(text("SET TRANSACTION READ ONLY"))
+            connection.execute(text("SET LOCAL statement_timeout = '4s'"))
+            inspector = inspect(connection)
+            tables = inspector.get_table_names(schema=schema)
+            if selected_table:
+                if selected_table not in tables:
+                    raise LookupError("The configured source table does not exist.")
+                tables = [selected_table]
+            for name in sorted(tables)[:12]:
+                table = Table(name, MetaData(), schema=schema, autoload_with=connection)
+                columns = list(table.columns)[:25]
+                if not columns:
+                    continue
+                rows = connection.execute(select(*columns).limit(24)).mappings().all()
+                for col in columns:
+                    signals, category = classify(col.name, [row[col.name] for row in rows])
+                    discoveries.append({
+                        "id": uuid4(), "company_id": company_id, "source": f"{schema}.{name}",
+                        "column_label": col.name, "column_type": type(col.type).__name__,
+                        "indicators": list(signals), "suggested_category": category,
+                    })
+    finally:
+        if dispose:
+            source.dispose()
+    if discoveries:
+        insert_rows = insert(Finding).values(discoveries)
+        db.execute(insert_rows.on_conflict_do_update(
+            index_elements=["company_id", "source", "column_label"],
+            set_={
+                "column_type": insert_rows.excluded.column_type,
+                "indicators": insert_rows.excluded.indicators,
+                "suggested_category": insert_rows.excluded.suggested_category,
+            },
+        ))
+    return len(discoveries)
+
+
+def finding_view(finding: Finding) -> ScanFinding:
+    return ScanFinding(
+        id=finding.id, company_id=finding.company_id, column_label=finding.column_label,
+        column_type=finding.column_type, indicators=tuple(finding.indicators),
+        suggested_category=Category(finding.suggested_category),
+        reviewed_category=Category(finding.reviewed_category) if finding.reviewed_category else None,
+    )
+
+
+
+
+2	router.py	backend/app/features/catalog_consent/router.py
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.core.access import Db, Registry, subject_for_actor, tenant
+from app.core.auth import CurrentActor
+from app.core.contracts import Category, ConsentChange, Purpose, Role
+from app.features.catalog_consent.identity import router as identity
+from app.features.catalog_consent.models import Consent, Dispute, Finding
+from app.features.catalog_consent.scanner import finding_view, scan
+from app.features.storage_retention.services import StorageUnavailable
+
+router = APIRouter()
+router.include_router(identity)
+catalog = APIRouter(prefix="/catalog-consent", tags=["Catalog and consent"])
+NOTICE_VERSION = "privacy-v1"
+
+
+class Review(BaseModel):
+    category: Category
+
+
+class Permission(BaseModel):
+    granted: bool
+
+
+class DisputeRequest(BaseModel):
+    notify_authority: bool = True
+
+
+class AuthorityReport(BaseModel):
+    reference: str = Field(min_length=4, max_length=120)
+
+
+@catalog.get("/findings")
+def findings(actor: CurrentActor, db: Db) -> list[dict]:
+    company = tenant(actor, Role.COMPLIANCE_OFFICER, Role.COMPANY_DEVELOPER)
+    rows = db.scalars(select(Finding).where(Finding.company_id == company).order_by(
+        Finding.source, Finding.column_label,
+    ).limit(300))
+    return [{**finding_view(row).model_dump(), "source": row.source} for row in rows]
+
+
+@catalog.post("/scans", status_code=201)
+def start_scan(actor: CurrentActor, db: Db) -> dict:
+    company = tenant(actor, Role.COMPANY_DEVELOPER, Role.COMPLIANCE_OFFICER)
+    try:
+        with db.begin():
+            count = scan(company, db)
+    except LookupError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(502, "The scan source could not be read. Check its connection and permissions.") from exc
+    return {"findings": count}
+
+
+@catalog.put("/findings/{finding_id}")
+def review(finding_id: UUID, body: Review, actor: CurrentActor, services: Registry):
+    return services.catalog_consent.review_scan_finding(actor, finding_id, body.category)
+
+
+@catalog.get("/permissions")
+def permissions(actor: CurrentActor, db: Db) -> list[dict]:
+    company = tenant(actor, Role.CUSTOMER)
+    subject = subject_for_actor(db, company, actor.subject_id)
+    rows = {row.purpose: row for row in db.scalars(select(Consent).where(
+        Consent.company_id == company, Consent.subject_id == subject.id,
+    ))}
+    return [{
+        "purpose": purpose,
+        "granted": bool(rows.get(purpose) and rows[purpose].granted),
+        "notice_version": NOTICE_VERSION,
+        "updated_at": rows[purpose].updated_at if purpose in rows else None,
+    } for purpose in Purpose]
+
+
+@catalog.put("/permissions/{purpose}")
+def set_permission(purpose: Purpose, body: Permission, actor: CurrentActor, db: Db, services: Registry) -> dict:
+    company = tenant(actor, Role.CUSTOMER)
+    try:
+        with db.begin():
+            subject = subject_for_actor(db, company, actor.subject_id, lock=True)
+            change = ConsentChange(
+                event_id=uuid4(), company_id=company, subject_id=subject.id, purpose=purpose,
+                granted=body.granted, notice_version=NOTICE_VERSION, occurred_at=datetime.now(UTC),
+            )
+            row = db.get(Consent, (company, subject.id, purpose))
+            if row is None or row.granted != body.granted or row.notice_version != NOTICE_VERSION:
+                record = insert(Consent).values(
+                    company_id=company, subject_id=subject.id, purpose=purpose, granted=change.granted,
+                    notice_version=change.notice_version, updated_at=change.occurred_at,
+                )
+                db.execute(record.on_conflict_do_update(
+                    index_elements=["company_id", "subject_id", "purpose"],
+                    set_={"granted": change.granted, "notice_version": NOTICE_VERSION,
+                          "updated_at": change.occurred_at},
+                ))
+                services.storage_retention.append_consent_receipt(db, change)
+    except StorageUnavailable as exc:
+        raise HTTPException(503, "The permission was not saved because its receipt could not be recorded.") from exc
+    return {"purpose": purpose, "granted": body.granted}
+
+
+def dispute_view(row: Dispute) -> dict:
+    return {
+        "correction_id": row.correction_id, "status": "Disputed by Customer", "reason": row.reason,
+        "requested_at": row.requested_at, "authority_requested": row.authority_requested,
+        "authority_reference": row.authority_reference,
+    }
+
+
+@catalog.get("/disputes")
+def disputes(actor: CurrentActor, db: Db) -> list[dict]:
+    company = tenant(actor, Role.COMPLIANCE_OFFICER, Role.CUSTOMER)
+    query = select(Dispute).where(Dispute.company_id == company)
+    if actor.role == Role.CUSTOMER:
+        query = query.where(Dispute.subject_id == actor.subject_id)
+    return [dispute_view(row) for row in db.scalars(query.order_by(Dispute.requested_at.desc()).limit(100))]
+
+
+@catalog.put("/disputes/{correction_id}")
+def dispute(correction_id: UUID, body: DisputeRequest, actor: CurrentActor, db: Db, services: Registry) -> dict:
+    company = tenant(actor, Role.CUSTOMER)
+    with db.begin():
+        subject = subject_for_actor(db, company, actor.subject_id, lock=True)
+        decision = services.partner_corrections.get_correction_decision(company, correction_id)
+        if decision is None or decision.subject_id != subject.id:
+            raise HTTPException(404, "Correction request not found.")
+        if decision.status != "refused":
+            raise HTTPException(409, "Only refused corrections can be disputed.")
+        row = db.get(Dispute, correction_id)
+        if row is None:
+            row = Dispute(
+                correction_id=correction_id, company_id=company, subject_id=subject.id,
+                reason=decision.refusal_reason or "", requested_at=datetime.now(UTC),
+                authority_requested=body.notify_authority,
+            )
+            db.add(row)
+        elif body.notify_authority:
+            row.authority_requested = True
+        return dispute_view(row)
+
+
+@catalog.put("/disputes/{correction_id}/authority")
+def record_authority_report(correction_id: UUID, body: AuthorityReport, actor: CurrentActor, db: Db) -> dict:
+    company = tenant(actor, Role.COMPLIANCE_OFFICER)
+    with db.begin():
+        row = db.scalar(select(Dispute).where(
+            Dispute.company_id == company, Dispute.correction_id == correction_id,
+        ).with_for_update())
+        if row is None or not row.authority_requested:
+            raise HTTPException(404, "Authority notification request not found.")
+        row.authority_reference = body.reference
+        return dispute_view(row)
+
+
+router.include_router(catalog)
+
+
+
+
+3	models.py	backend/app/features/catalog_consent/models.py
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import JSON, DateTime, ForeignKey, LargeBinary, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db import MainBase
+
+
+class Account(MainBase):
+    __tablename__ = "catalog_accounts"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    company_id: Mapped[UUID | None] = mapped_column(ForeignKey("companies.id"))
+    subject_id: Mapped[UUID | None] = mapped_column(ForeignKey("subjects.id"), index=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    phone: Mapped[str] = mapped_column(String(20))
+    password_hash: Mapped[str] = mapped_column(String(180))
+    role: Mapped[str] = mapped_column(String(32))
+    identity_nonce: Mapped[bytes | None] = mapped_column(LargeBinary)
+    identity_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
+
+
+class CompanyApplication(MainBase):
+    __tablename__ = "catalog_company_applications"
+
+    company_id: Mapped[UUID] = mapped_column(ForeignKey("companies.id"), primary_key=True)
+    trade_license: Mapped[str] = mapped_column(String(100))
+    registration_number: Mapped[str] = mapped_column(String(35))
+    officer_email: Mapped[str] = mapped_column(String(254))
+    state: Mapped[str] = mapped_column(String(16), index=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_by: Mapped[UUID | None]
+
+
+class Consent(MainBase):
+    __tablename__ = "catalog_consents"
+
+    company_id: Mapped[UUID] = mapped_column(ForeignKey("companies.id"), primary_key=True)
+    subject_id: Mapped[UUID] = mapped_column(ForeignKey("subjects.id"), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(32), primary_key=True)
+    granted: Mapped[bool]
+    notice_version: Mapped[str] = mapped_column(String(32))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Finding(MainBase):
+    __tablename__ = "catalog_findings"
+    __table_args__ = (UniqueConstraint("company_id", "source", "column_label"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    company_id: Mapped[UUID] = mapped_column(ForeignKey("companies.id"), index=True)
+    source: Mapped[str] = mapped_column(String(260))
+    column_label: Mapped[str] = mapped_column(String(128))
+    column_type: Mapped[str] = mapped_column(String(128))
+    indicators: Mapped[list] = mapped_column(JSON)
+    suggested_category: Mapped[str] = mapped_column(String(16))
+    reviewed_category: Mapped[str | None] = mapped_column(String(16))
+    reviewed_by: Mapped[UUID | None]
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Dispute(MainBase):
+    __tablename__ = "catalog_disputes"
+
+    correction_id: Mapped[UUID] = mapped_column(primary_key=True)
+    company_id: Mapped[UUID] = mapped_column(ForeignKey("companies.id"), index=True)
+    subject_id: Mapped[UUID] = mapped_column(ForeignKey("subjects.id"), index=True)
+    reason: Mapped[str] = mapped_column(Text)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    authority_requested: Mapped[bool]
+    authority_reference: Mapped[str | None] = mapped_column(String(120))
+
+
+class ScannerFixture(MainBase):
+    __tablename__ = "catalog_demo_records"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    national_id: Mapped[str] = mapped_column(String(17))
+    mobile: Mapped[str] = mapped_column(String(16))
+    diagnosis: Mapped[str] = mapped_column(String(80))
+    bank_account: Mapped[str] = mapped_column(String(35))
+    public_title: Mapped[str] = mapped_column(String(80))
+
+
+
+
+
+4	runtime.py	backend/app/features/catalog_consent/runtime.py
+from datetime import UTC, datetime
+from uuid import UUID
+
+from fastapi import HTTPException
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from app.core.access import tenant
+from app.core.contracts import Actor, Category, ConsentState, Purpose, Role, ScanFinding, Services
+from app.core.db import sessions
+from app.core.demo import COMPANY_ID
+from app.features.catalog_consent.models import (
+    Account,
+    CompanyApplication,
+    Consent,
+    Dispute,
+    Finding,
+    ScannerFixture,
+)
+from app.features.catalog_consent.scanner import finding_view
+
+
+class CatalogService:
+    def read_scan_finding(self, company_id: UUID, finding_id: UUID) -> ScanFinding | None:
+        with sessions("main")() as db:
+            row = db.scalar(select(Finding).where(
+                Finding.company_id == company_id, Finding.id == finding_id,
+            ))
+            return finding_view(row) if row else None
+
+    def review_scan_finding(self, actor: Actor, finding_id: UUID, category: Category) -> ScanFinding:
+        company = tenant(actor, Role.COMPLIANCE_OFFICER)
+        with sessions("main").begin() as db:
+            row = db.scalar(select(Finding).where(
+                Finding.company_id == company, Finding.id == finding_id,
+            ).with_for_update())
+            if row is None:
+                raise HTTPException(404, "Scan finding not found.")
+            row.reviewed_category, row.reviewed_by = category, actor.actor_id
+            row.reviewed_at = datetime.now(UTC)
+            return finding_view(row)
+
+    def get_consent(self, company_id: UUID, subject_id: UUID, purpose: Purpose) -> ConsentState | None:
+        with sessions("main")() as db:
+            row = db.get(Consent, (company_id, subject_id, purpose))
+            if row is None:
+                return None
+            return ConsentState(granted=row.granted, notice_version=row.notice_version, updated_at=row.updated_at)
+
+
+def erase(db: Session, company_id: UUID, subject_id: UUID, action_id: UUID) -> None:
+    for model in (Account, Consent, Dispute):
+        db.execute(delete(model).where(model.company_id == company_id, model.subject_id == subject_id))
+
+
+def register(services: Services) -> None:
+    services.catalog_consent = CatalogService()
+    services.erasure_cleanups["catalog_consent"] = erase
+
+
+def seed() -> None:
+    with sessions("main").begin() as db:
+        db.execute(insert(ScannerFixture).values(
+            id=1, national_id="1000000042", mobile="+8801700000042",
+            diagnosis="Synthetic asthma example", bank_account="DEMO-42", public_title="Catalog demo",
+        ).on_conflict_do_nothing())
+        db.execute(insert(CompanyApplication).values(
+            company_id=COMPANY_ID, trade_license="DEMO-LICENSE-001",
+            registration_number="DEMO-TIN-001", officer_email="officer@example.test",
+            state="approved",
+        ).on_conflict_do_nothing())
+
+
+
+
+
+5	identity.py	backend/app/features/catalog_consent/identity.py
+import hashlib
+import hmac
+import json
+import secrets
+import smtplib
+from email.message import EmailMessage
+from functools import lru_cache
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field, StringConstraints
+from redis import Redis
+from redis.exceptions import RedisError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from app.core.access import Db
+from app.core.auth import SessionInfo, issue_session
+from app.core.config import settings
+from app.core.contracts import Actor, Role
+from app.core.demo import COMPANY_ID
+from app.core.models import Company, Subject
+from app.features.catalog_consent.models import Account, CompanyApplication
+from app.features.storage_retention.services import seal_payload
+
+router = APIRouter(prefix="/session", tags=["Registration and sign-in"])
+Email = Annotated[str, StringConstraints(
+    strip_whitespace=True, to_lower=True, max_length=254, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$",
+)]
+Secret = Annotated[str, StringConstraints(min_length=10, max_length=128)]
+OTP_LIFETIME = 300
+
+
+class Registration(BaseModel):
+    kind: Literal["customer", "company"]
+    name: str = Field(min_length=2, max_length=120)
+    email: Email
+    phone: str = Field(pattern=r"^\+8801[3-9]\d{8}$")
+    password: Secret
+    nid: str | None = Field(None, pattern=r"^(\d{10}|\d{13}|\d{17})$")
+    trade_license: str | None = Field(None, min_length=3, max_length=100)
+    registration_number: str | None = Field(None, min_length=3, max_length=35)
+    officer_email: Email | None = None
+
+
+class SignIn(BaseModel):
+    email: Email
+    password: Secret
+
+
+class Confirm(BaseModel):
+    challenge: UUID
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class Challenge(BaseModel):
+    challenge: UUID
+    delivery: Literal["demo", "email"]
+    demo_code: str | None = None
+
+
+@lru_cache
+def redis_client() -> Redis:
+    return Redis.from_url(settings().redis_url, decode_responses=True, socket_timeout=3)
+
+
+def hash_password(password: str, salt: bytes | None = None) -> str:
+    salt = salt if salt is not None else secrets.token_bytes(16)
+    derived = hashlib.scrypt(password.encode(), salt=salt, n=32768, r=8, p=1, maxmem=64 << 20)
+    return f"{salt.hex()}:{derived.hex()}"
+
+
+def check_password(password: str, stored: str) -> bool:
+    return hmac.compare_digest(hash_password(password, bytes.fromhex(stored.split(":")[0])), stored)
+
+
+def otp_digest(challenge: UUID, code: str) -> str:
+    secret = settings().session_secret
+    if secret is None:
+        raise HTTPException(503, "One-time verification is unavailable.")
+    return hmac.digest(secret.get_secret_value().encode(), f"{challenge}:{code}".encode(), "sha256").hex()
+
+
+@router.post("/register", status_code=201)
+def register(body: Registration, db: Db) -> dict:
+    account_id = uuid4()
+    if body.kind == "customer":
+        if not body.nid:
+            raise HTTPException(422, "Enter the customer's NID.")
+        if not settings().demo_mode:
+            raise HTTPException(503, "Customer enrollment is available in the coursework demo.")
+        company_id, subject_id, role = COMPANY_ID, uuid4(), Role.CUSTOMER
+        nonce, ciphertext = seal_payload(f"account-identity:{account_id}", {"nid": body.nid})
+    else:
+        if not (body.trade_license and body.registration_number and body.officer_email):
+            raise HTTPException(422, "Provide a trade license, TIN or BIN, and officer email.")
+        company_id, subject_id, role = uuid4(), None, Role.COMPANY_DEVELOPER
+        nonce = ciphertext = None
+    account = Account(
+        id=account_id, company_id=company_id, subject_id=subject_id, email=body.email,
+        phone=body.phone, password_hash=hash_password(body.password), role=role,
+        identity_nonce=nonce, identity_ciphertext=ciphertext,
+    )
+    try:
+        with db.begin():
+            if subject_id:
+                db.add(Subject(id=subject_id, company_id=company_id, display_name=body.name))
+                db.flush()
+            else:
+                db.add(Company(id=company_id, name=body.name))
+                db.flush()
+                db.add(CompanyApplication(
+                    company_id=company_id, trade_license=body.trade_license,
+                    registration_number=body.registration_number, officer_email=body.officer_email,
+                    state="pending",
+                ))
+            db.add(account)
+    except IntegrityError as exc:
+        raise HTTPException(409, "Could not create this account. Try signing in.") from exc
+    return {"registered": True, "role": role}
+
+
+def send_otp(email: str, code: str) -> None:
+    config = settings()
+    if not config.smtp_host or not config.smtp_from:
+        raise HTTPException(503, "OTP delivery has not been configured.")
+    message = EmailMessage()
+    message["From"], message["To"], message["Subject"] = config.smtp_from, email, "DataGhor verification"
+    message.set_content(f"Your DataGhor verification code is {code}. It expires in five minutes.")
+    try:
+        with smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, timeout=8) as mail:
+            if config.smtp_username and config.smtp_password:
+                mail.login(config.smtp_username, config.smtp_password.get_secret_value())
+            mail.send_message(message)
+    except (OSError, smtplib.SMTPException) as exc:
+        raise HTTPException(503, "OTP delivery failed. Please try again.") from exc
+
+
+@router.post("/login")
+def begin_login(body: SignIn, request: Request, db: Db) -> Challenge:
+    redis = redis_client()
+    ip = request.client.host if request.client else "unknown"
+    try:
+        for label, limit in ((body.email, 6), (ip, 60)):
+            key = "login-rate:" + hashlib.sha256(label.encode()).hexdigest()
+            with redis.pipeline() as pipe:
+                attempts, _ = pipe.incr(key).expire(key, OTP_LIFETIME, nx=True).execute()
+            if attempts > limit:
+                raise HTTPException(429, "Too many sign-in attempts. Try again in five minutes.")
+        account = db.scalar(select(Account).where(Account.email == body.email))
+        if account is None:
+            hash_password(body.password, b"\x00" * 16)
+            raise HTTPException(401, "Email or password is incorrect.")
+        if not check_password(body.password, account.password_hash):
+            raise HTTPException(401, "Email or password is incorrect.")
+        challenge, code = uuid4(), f"{secrets.randbelow(1_000_000):06d}"
+        demo = settings().demo_mode
+        if not demo:
+            send_otp(account.email, code)
+        redis.setex(f"otp:{challenge}", OTP_LIFETIME, json.dumps([str(account.id), otp_digest(challenge, code)]))
+    except RedisError as exc:
+        raise HTTPException(503, "Sign-in verification is temporarily unavailable.") from exc
+    return Challenge(challenge=challenge, delivery="demo" if demo else "email", demo_code=code if demo else None)
+
+
+@router.post("/verify")
+def verify_login(body: Confirm, response: Response, db: Db) -> SessionInfo:
+    try:
+        stored = redis_client().getdel(f"otp:{body.challenge}")
+    except RedisError as exc:
+        raise HTTPException(503, "Sign-in verification is temporarily unavailable.") from exc
+    if stored:
+        account_id, expected = json.loads(stored)
+        if hmac.compare_digest(expected, otp_digest(body.challenge, body.code)):
+            account = db.get(Account, UUID(account_id))
+            if account is not None:
+                actor = Actor(
+                    actor_id=account.id, role=Role(account.role), company_id=account.company_id,
+                    subject_id=account.subject_id,
+                )
+                issue_session(response, actor)
+                return SessionInfo(**actor.model_dump(), demo=settings().demo_mode)
+    raise HTTPException(401, "The code was incorrect, used, or expired. Sign in again for a new code.")
+
+
+
+
+6	workspace.tsx	frontend/src/features/catalog-consent/workspace.tsx
+"use client";
+
+import Link from "next/link";
+import { useState } from "react";
+
+import { request } from "@/components/api";
+import { Empty, Feedback, Field, Panel, useAction, useRead } from "@/components/feature";
+import { useSession } from "@/components/session";
+
+const catalog = "/catalog-consent";
+const partners = "/partner-corrections";
+const categories = ["Public", "Internal", "Confidential", "Restricted"];
+const labels = {
+  en: { identity_check: "Identity check", home_delivery: "Home delivery", promo_sms: "Promotional SMS" },
+  bn: { identity_check: "পরিচয় যাচাই", home_delivery: "বাড়িতে পণ্য পৌঁছানো", promo_sms: "প্রচারমূলক এসএমএস" },
+};
+type Permission = { purpose: keyof typeof labels.en; granted: boolean; updated_at?: string };
+type Finding = { id: string; source: string; column_label: string; column_type: string; indicators: string[]; suggested_category: string; reviewed_category?: string };
+type Explanation = { category: string; explanation: string; source: string };
+type Dispute = { correction_id: string; status: string; reason: string; authority_requested: boolean; authority_reference: string | null };
+type Correction = { id: string; status: string; refusal_reason?: string; field: string };
+
+function Scan({ officer }: { officer: boolean }) {
+  const result = useRead<Finding[]>(catalog + "/findings", true);
+  const action = useAction(result.reload);
+  return <Panel title="Connected database scan">
+    <div className="row-actions">
+      <button className="data-button" disabled={action.busy} onClick={() => void action.run(
+        () => request(catalog + "/scans", { method: "POST" }), "Scan finished.",
+      )}>{action.busy ? "Scanning…" : "Scan connected database"}</button>
+    </div>
+    <Feedback error={result.error} loading={result.loading} />
+    <Feedback {...action} />
+    {!result.loading && result.data?.length === 0 && <Empty>Run a scan to see column classifications.</Empty>}
+    {result.data && result.data.length > 0 && <div className="feature-list">
+      {result.data.map((finding) => <FindingRow key={finding.id} finding={finding} officer={officer} reload={result.reload} />)}
+    </div>}
+  </Panel>;
+}
+
+function FindingRow({ finding, officer, reload }: { finding: Finding; officer: boolean; reload: () => void }) {
+  const [category, setCategory] = useState(finding.reviewed_category ?? finding.suggested_category);
+  const [language, setLanguage] = useState("en");
+  const [explanation, setExplanation] = useState<Explanation>();
+  const review = useAction(reload);
+  const explain = useAction();
+  return <article className="feature-row">
+    <div className="row-actions"><h3>{finding.column_label}</h3>
+      <span className="status-label">{finding.reviewed_category ?? finding.suggested_category}</span>
+    </div>
+    <p>{finding.source} · {finding.column_type} · {finding.reviewed_category ? "Reviewed" : "Suggested"}</p>
+    {officer && <form className="row-actions" onSubmit={(event) => {
+      event.preventDefault();
+      void review.run(() => request(catalog + "/findings/" + finding.id,
+        { method: "PUT", body: JSON.stringify({ category }) }), "Classification saved.");
+    }}>
+      <select aria-label={finding.column_label + " classification"} className="feature-select" value={category} onChange={(event) => setCategory(event.target.value)}>
+        {categories.map((value) => <option key={value}>{value}</option>)}
+      </select>
+      <button className="data-button secondary" disabled={review.busy}>Save classification</button>
+      <select aria-label="Explanation language" className="feature-select" value={language} onChange={(event) => setLanguage(event.target.value)}>
+        <option value="en">English</option><option value="bn">বাংলা</option>
+      </select>
+      <button type="button" className="data-button secondary" disabled={explain.busy} onClick={() => void explain.run(async () => {
+        const response = await request<Explanation>(partners + "/findings/" + finding.id + "/explain",
+          { method: "POST", body: JSON.stringify({ language }) });
+        setExplanation(response);
+      })}>Explain finding</button>
+    </form>}
+    <Feedback {...review} />
+    <Feedback {...explain} />
+    {explanation && <p className="alert" lang={language}>{explanation.source} · {explanation.category} · {explanation.explanation}</p>}
+    {explanation && <div><button type="button" className="data-button secondary" onClick={() => setCategory(explanation.category)}>Use suggested classification</button></div>}
+  </article>;
+}
+
+function Permissions() {
+  const [language, setLanguage] = useState<"en" | "bn">("en");
+  const result = useRead<Permission[]>(catalog + "/permissions", true);
+  const change = useAction(result.reload);
+  return <Panel title={language === "bn" ? "আপনার অনুমতি" : "Your permissions"}>
+    <div><select className="feature-select" aria-label="Permission language" value={language} onChange={(event) => setLanguage(event.target.value as "en" | "bn")}>
+      <option value="en">English</option><option value="bn">বাংলা</option>
+    </select></div>
+    <p lang={language}>{language === "bn" ? "প্রতিটি কাজের জন্য আলাদা অনুমতি দিন বা প্রত্যাহার করুন।" : "Give or withdraw permission for each purpose separately."}</p>
+    <Feedback error={result.error} loading={result.loading} />
+    <Feedback {...change} />
+    <div className="feature-list" lang={language}>
+      {result.data?.map((item) => <div className="feature-row" key={item.purpose}>
+        <h3>{labels[language][item.purpose]}</h3>
+        <p>{item.granted ? language === "bn" ? "অনুমতি দেওয়া হয়েছে" : "Allowed" : language === "bn" ? "অনুমতি নেই" : "Not allowed"}</p>
+        <div><button disabled={change.busy} type="button" className={"data-button" + (item.granted ? " secondary" : "")}
+          onClick={() => void change.run(() => request(catalog + "/permissions/" + item.purpose, {
+            method: "PUT", body: JSON.stringify({ granted: !item.granted }),
+          }), language === "bn" ? "অনুমতি সংরক্ষিত হয়েছে।" : "Permission saved.")}>
+          {item.granted ? language === "bn" ? "প্রত্যাহার করুন" : "Withdraw permission" : language === "bn" ? "অনুমতি দিন" : "Allow"}
+        </button></div>
+      </div>)}
+    </div>
+  </Panel>;
+}
+
+function Disputes({ customer }: { customer: boolean }) {
+  const disputes = useRead<Dispute[]>(catalog + "/disputes", true);
+  const corrections = useRead<Correction[]>(partners + "/corrections", customer);
+  const action = useAction(disputes.reload);
+  const refused = corrections.data?.filter((row) => row.status === "refused" && !disputes.data?.some((item) => item.correction_id === row.id));
+  return <Panel title={customer ? "Refused corrections and disputes" : "Disputed records"}>
+    <Feedback error={disputes.error || corrections.error} loading={disputes.loading} />
+    <Feedback {...action} />
+    {disputes.data?.length === 0 && !refused?.length && <Empty>No disputes to review.</Empty>}
+    {refused?.map((row) => <article className="feature-row" key={row.id}>
+      <h3>Refused {row.field} correction</h3><p>{row.refusal_reason}</p>
+      <div><button className="data-button" disabled={action.busy} onClick={() => void action.run(
+        () => request(catalog + "/disputes/" + row.id, { method: "PUT", body: JSON.stringify({ notify_authority: true }) }),
+        "Record marked disputed. Authority notification requested.",
+      )}>Dispute and request Authority notice</button></div>
+    </article>)}
+    {disputes.data?.map((row) => <article className="feature-row" key={row.correction_id}>
+      <h3>{row.status}</h3><p>{row.reason}</p>
+      <p>{row.authority_reference ? "Authority reference " + row.authority_reference : row.authority_requested ? "Authority notification requested" : "No Authority notification requested"}</p>
+      {!customer && row.authority_requested && !row.authority_reference && <form className="data-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const reference = new FormData(event.currentTarget).get("reference");
+          void action.run(() => request(catalog + "/disputes/" + row.correction_id + "/authority",
+            { method: "PUT", body: JSON.stringify({ reference }) }), "Authority reference recorded.");
+        }}>
+        <Field label="Authority report reference"><input name="reference" minLength={4} maxLength={120} required /></Field>
+        <div><button className="data-button secondary" disabled={action.busy}>Record notification</button></div>
+      </form>}
+    </article>)}
+  </Panel>;
+}
+
+export default function CatalogWorkspace() {
+  const { actor, loading } = useSession();
+  const customer = actor?.role === "customer";
+  const officer = actor?.role === "compliance_officer";
+  const developer = actor?.role === "company_developer";
+  return <>
+    <header className="page-heading"><h1>Catalog & consent</h1>
+      <p>Classify database columns, manage customer permissions, and review disputes.</p></header>
+    <div className="feature-stack" key={actor?.actor_id}>
+      {loading && <Feedback loading />}
+      {!loading && !actor && <Panel title="Sign in to open this workspace"><div><Link href="/sign-in" className="data-link">Sign in</Link></div></Panel>}
+      {customer && <Permissions />}
+      {(officer || developer) && <Scan officer={officer} />}
+      {(officer || customer) && <Disputes customer={customer} />}
+      {actor && !customer && !officer && !developer && <Empty>This workspace serves customers, compliance officers, and company developers.</Empty>}
+    </div>
+  </>;
+}
+
+
+
+
+
+7	page.tsx	frontend/src/app/catalog-consent/page.tsx
+import CatalogWorkspace from "@/features/catalog-consent/workspace";
+export default CatalogWorkspace;
+
+
+
+
+
+8	page.tsx	frontend/src/app/sign-in/page.tsx
+"use client";
+
+import { useRouter } from "next/navigation";
+import { useState, type FormEvent } from "react";
+
+import { request } from "@/components/api";
+import { Feedback, Field, Panel, useAction } from "@/components/feature";
+import { type Actor, useSession } from "@/components/session";
+
+type Challenge = { challenge: string; delivery: string; demo_code?: string };
+const destinations = {
+  customer: "/catalog-consent", company_developer: "/secure-access",
+  compliance_officer: "/catalog-consent", system_admin: "/secure-access",
+  partner_vendor: "/partner-corrections",
+};
+
+export default function SignIn() {
+  const [mode, setMode] = useState<"sign in" | "customer" | "company">("sign in");
+  const [challenge, setChallenge] = useState<Challenge>();
+  const action = useAction();
+  const { setActor } = useSession();
+  const router = useRouter();
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = Object.fromEntries(new FormData(event.currentTarget));
+    void action.run(async () => {
+      if (challenge) {
+        const actor = await request<Actor>("/session/verify", {
+          method: "POST", body: JSON.stringify({ challenge: challenge.challenge, code: form.code }),
+        });
+        setActor(actor);
+        router.push(destinations[actor.role]);
+      } else if (mode === "sign in") {
+        setChallenge(await request<Challenge>("/session/login", { method: "POST", body: JSON.stringify(form) }));
+      } else {
+        await request("/session/register", { method: "POST", body: JSON.stringify({ ...form, kind: mode }) });
+        setMode("sign in");
+      }
+    }, mode !== "sign in" ? "Registration received. You can now sign in." : "");
+  }
+
+  return <>
+    <header className="page-heading"><h1>DataGhor account</h1></header>
+    <Panel title={challenge ? "Enter your verification code" : mode === "sign in" ? "Sign in" : "Register"}>
+      {!challenge && <div className="row-actions" aria-label="Account action">
+        {(["sign in", "customer", "company"] as const).map((value) => <button key={value} type="button" aria-pressed={mode === value}
+          className={"data-button" + (mode === value ? "" : " secondary")} onClick={() => setMode(value)}>
+          {value === "sign in" ? "Sign in" : value === "customer" ? "Register as a customer" : "Register a company"}
+        </button>)}
+      </div>}
+      <Feedback {...action} />
+      <form className="data-form" onSubmit={submit} key={challenge?.challenge ?? mode}>
+        {challenge ? <>
+          {challenge.demo_code && <p className="alert">Local demo code <strong>{challenge.demo_code}</strong></p>}
+          {!challenge.demo_code && <p>Check your email for a six-digit code.</p>}
+          <Field label="Verification code"><input name="code" autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" required /></Field>
+          <div className="row-actions">
+            <button className="data-button" disabled={action.busy}>Verify and sign in</button>
+            <button className="data-button secondary" type="button" onClick={() => setChallenge(undefined)}>Get a new code</button>
+          </div>
+        </> : <>
+          {mode !== "sign in" && <>
+            <Field label={mode === "company" ? "Company name" : "Full name"}><input name="name" required minLength={2} maxLength={120} /></Field>
+            <Field label="Mobile number"><input name="phone" type="tel" placeholder="+8801700000042" autoComplete="tel" required /></Field>
+          </>}
+          <Field label="Email"><input name="email" type="email" autoComplete="email" required /></Field>
+          <Field label="Password"><input name="password" type="password" minLength={10} maxLength={128} autoComplete={mode === "sign in" ? "current-password" : "new-password"} required /></Field>
+          {mode === "customer" && <Field label="NID number"><input name="nid" inputMode="numeric" pattern="[0-9]{10}|[0-9]{13}|[0-9]{17}" required /></Field>}
+          {mode === "company" && <>
+            <Field label="Trade license number"><input name="trade_license" minLength={3} required /></Field>
+            <Field label="TIN or BIN"><input name="registration_number" minLength={3} required /></Field>
+            <Field label="Compliance officer email"><input name="officer_email" type="email" required /></Field>
+          </>}
+          <div className="form-actions"><button className="data-button" disabled={action.busy}>{mode === "sign in" ? "Continue to verification" : "Register"}</button></div>
+        </>}
+      </form>
+    </Panel>
+  </>;
+}
+
+
+
+
+9	__init__.py	backend/app/features/catalog_consent/__init__.py
+<empty though what to do ??? >
+
+
+
+
+
+B. Shared supporting files — 10
+Priority 2 — Understand connections
+#	File	Exact path inside DataGhor
+10	auth.py	backend/app/core/auth.py
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from itsdangerous import BadData, URLSafeTimedSerializer
+from pydantic import ValidationError
+
+from app.core.config import settings
+from app.core.contracts import Actor, Role
+from app.core.demo import demo_actor
+
+router = APIRouter(prefix="/session", tags=["Session"])
+COOKIE_NAME = "dataghor_session"
+SESSION_SECONDS = 3600
+
+
+def signer() -> URLSafeTimedSerializer:
+    secret = settings().session_secret
+    if secret is None:
+        raise HTTPException(503, "Session signing is unavailable.")
+    return URLSafeTimedSerializer(secret.get_secret_value(), salt="dataghor-session-v1")
+
+
+def issue_session(response: Response, actor: Actor) -> None:
+    response.set_cookie(
+        COOKIE_NAME,
+        signer().dumps(actor.model_dump(mode="json")),
+        max_age=SESSION_SECONDS,
+        httponly=True,
+        secure=settings().secure_cookies,
+        samesite="strict",
+        path="/",
+    )
+
+
+def current_actor(request: Request) -> Actor:
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
+        raise HTTPException(401, "Sign in to continue.")
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        if request.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}:
+            raise HTTPException(403, "Send the request from the DataGhor workspace.")
+    try:
+        return Actor.model_validate(signer().loads(token, max_age=SESSION_SECONDS))
+    except (BadData, ValidationError) as exc:
+        raise HTTPException(401, "Your session has expired. Sign in again.") from exc
+
+
+CurrentActor = Annotated[Actor, Depends(current_actor)]
+
+
+class SessionInfo(Actor):
+    demo: bool
+
+
+@router.get("/mode")
+def session_mode() -> dict:
+    return {"demo": settings().demo_mode}
+
+
+@router.get("")
+def read_session(actor: CurrentActor) -> SessionInfo:
+    return SessionInfo(**actor.model_dump(), demo=settings().demo_mode)
+
+
+@router.delete("", status_code=204)
+def sign_out(response: Response) -> None:
+    response.delete_cookie(COOKIE_NAME, path="/")
+
+
+@router.post("/demo/{role}")
+def start_demo_session(role: Role, response: Response) -> SessionInfo:
+    if not settings().demo_mode:
+        raise HTTPException(404, "Demo sessions are disabled.")
+    actor = demo_actor(role)
+    issue_session(response, actor)
+    return SessionInfo(**actor.model_dump(), demo=True)
+
+
+
+
+
+11	demo.py	backend/app/core/demo.py
+from uuid import UUID
+
+from sqlalchemy.dialects.postgresql import insert
+
+from app.core.contracts import Actor, Role
+from app.core.db import sessions
+from app.core.models import Company, Subject
+
+COMPANY_ID = UUID("608be045-264a-4ff3-b335-39c63f1bbde0")
+SUBJECT_ID = UUID("831ef2f7-8e7c-4cec-b8f4-6f3dffa3bdcd")
+DEMO_PARTNER_ID = UUID("03ed9e34-b47c-4844-a91e-ee8f41e2c122")
+OTHER_COMPANY_ID = UUID("9dfac501-0ae2-4d52-b388-09402d0f5442")
+OTHER_SUBJECT_ID = UUID("f6363899-78fd-4e3f-a375-e06c609dfe39")
+
+
+def demo_actor(role: Role) -> Actor:
+    return Actor(
+        actor_id=UUID(int=100 + list(Role).index(role)),
+        role=role,
+        company_id=None if role == Role.SYSTEM_ADMIN else COMPANY_ID,
+        subject_id=SUBJECT_ID if role == Role.CUSTOMER else None,
+        partner_id=DEMO_PARTNER_ID if role == Role.PARTNER_VENDOR else None,
+    )
+
+
+def seed_foundation() -> None:
+    with sessions("main").begin() as db:
+        db.execute(
+            insert(Company)
+            .values(
+                [
+                    {"id": COMPANY_ID, "name": "Padma Market"},
+                    {"id": OTHER_COMPANY_ID, "name": "Meghna Market"},
+                ]
+            )
+            .on_conflict_do_nothing()
+        )
+        db.execute(
+            insert(Subject)
+            .values(
+                [
+                    {"id": SUBJECT_ID, "company_id": COMPANY_ID, "display_name": "Demo Customer"},
+                    {
+                        "id": OTHER_SUBJECT_ID,
+                        "company_id": OTHER_COMPANY_ID,
+                        "display_name": "Other Demo Customer",
+                    },
+                ]
+            )
+            .on_conflict_do_nothing()
+        )
+
+
+
+
+
+
+12	api.ts	frontend/src/components/api.ts
+export async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch("/api/v1" + path, {
+    ...options,
+    cache: "no-store",
+    headers: options?.body && !(options.body instanceof FormData) ? { "Content-Type": "application/json", ...options.headers } : options?.headers,
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(typeof body?.detail === "string" ? body.detail : "The request could not be completed.");
+  }
+  return response.status === 204 ? (undefined as T) : response.json();
+}
+
+
+
+
+
+
+13	next.config.ts	frontend/next.config.ts
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  output: "standalone",
+  async rewrites() {
+    const upstream = process.env.NEXT_API_ORIGIN ?? "http://127.0.0.1:8000";
+    return [{ source: "/api/v1/:path*", destination: upstream + "/api/v1/:path*" }];
+  },
+};
+
+export default nextConfig;
+
+
+
+
+
+14	feature.tsx	frontend/src/components/feature.tsx
+"use client";
+
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+
+import { request } from "./api";
+
+export type Result<T> = {
+  data: T | undefined;
+  error: string;
+  loading: boolean;
+  reload: () => void;
+};
+
+export function useRead<T>(path: string, active: boolean, scope?: string): Result<T> {
+  const [data, setData] = useState<T>();
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(active);
+  const [revision, setRevision] = useState(0);
+  const reload = useCallback(() => setRevision((value) => value + 1), []);
+
+  useEffect(() => {
+    if (!active) return;
+    let current = true;
+    request<T>(path)
+      .then((response) => {
+        if (current) {
+          setData(response);
+          setError("");
+        }
+      })
+      .catch((err: Error) => { if (current) setError(err.message); })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [path, active, revision, scope]);
+
+  return { data, error, loading, reload };
+}
+
+export function useAction(after?: () => void) {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  async function run(task: () => Promise<unknown>, success = "") {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await task();
+      setMessage(success);
+      after?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not complete the request.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return { busy, error, message, run };
+}
+
+export function Feedback({ error, message, loading }: { error?: string; message?: string; loading?: boolean }) {
+  return <>
+    {loading && <p role="status">Loading…</p>}
+    {error && <p role="alert" className="alert error">{error}</p>}
+    {message && <p role="status" className="alert">{message}</p>}
+  </>;
+}
+
+export function Panel({ title, children }: { title: string; children: ReactNode }) {
+  return <section className="feature-panel"><h2>{title}</h2>{children}</section>;
+}
+
+export function Field({ label, children }: { label: string; children: ReactNode }) {
+  return <label className="data-field"><span>{label}</span>{children}</label>;
+}
+
+export function Empty({ children }: { children: ReactNode }) {
+  return <p className="empty-state">{children}</p>;
+}
+
+export const purposes = [
+  ["identity_check", "Identity check"],
+  ["home_delivery", "Home delivery"],
+  ["promo_sms", "Promotional SMS"],
+] as const;
+
+export function PurposeOptions() {
+  return <>{purposes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</>;
+}
+
+export function dhakaTime(value: string) {
+  return new Intl.DateTimeFormat("en-GB", {
+    dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Dhaka",
+  }).format(new Date(value));
+}
+
+
+
+
+
+
+
+15	main.py	backend/app/main.py
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+from app.core.auth import router as session
+from app.core.contracts import Services
+from app.core.health import router as health
+from app.features.catalog_consent import runtime as catalog_runtime
+from app.features.catalog_consent.router import router as catalog
+from app.features.partner_corrections import runtime as partners_runtime
+from app.features.partner_corrections.router import router as partners
+from app.features.secure_access import runtime as secure_runtime
+from app.features.secure_access.router import router as secure
+from app.features.storage_retention import runtime as storage_runtime
+from app.features.storage_retention.router import router as storage
+from app.features.storage_retention.services import StorageUnavailable
+
+
+def build_services() -> Services:
+    services = Services()
+    for feature in (catalog_runtime, storage_runtime, secure_runtime, partners_runtime):
+        feature.register(services)
+    return services
+
+
+app = FastAPI(title="DataGhor")
+app.state.services = build_services()
+api = APIRouter(prefix="/api/v1")
+for router in (health, session, catalog, storage, secure, partners):
+    api.include_router(router)
+app.include_router(api)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_input(request: Request, exc: RequestValidationError) -> JSONResponse:
+    fields = {
+        str(error["loc"][-1]).replace("_", " ") for error in exc.errors()
+        if error.get("loc")
+    }
+    detail = "Check " + ", ".join(sorted(fields)) + "." if fields else "Check the request fields."
+    return JSONResponse({"detail": detail}, status_code=422)
+
+
+@app.exception_handler(StorageUnavailable)
+async def storage_unavailable(request: Request, exc: StorageUnavailable) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=503)
+
+
+
+
+
+
+16	access.py	backend/app/core/access.py
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, HTTPException, Request
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.contracts import Actor, Role, Services
+from app.core.db import main_session
+from app.core.models import Subject
+
+Db = Annotated[Session, Depends(main_session)]
+
+
+def service_registry(request: Request) -> Services:
+    return request.app.state.services
+
+
+Registry = Annotated[Services, Depends(service_registry)]
+
+
+def tenant(actor: Actor, *roles: Role) -> UUID:
+    if actor.role not in roles or actor.company_id is None:
+        raise HTTPException(403, "Your role cannot perform this action.")
+    return actor.company_id
+
+
+def subject_for_actor(
+    db: Session, company_id: UUID, subject_id: UUID | None, *, lock: bool = False
+) -> Subject:
+    query = select(Subject).where(Subject.company_id == company_id, Subject.id == subject_id)
+    subject = db.scalar(query.with_for_update().execution_options(populate_existing=True) if lock else query)
+    if subject is None:
+        raise HTTPException(404, "Customer not found.")
+    if subject.erasure_requested_at is not None or subject.erased_at is not None:
+        raise HTTPException(409, "The customer record is being erased or has been erased.")
+    return subject
+
+
+
+
+
+17	contracts.py	backend/app/core/contracts.py
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from typing import Literal, Protocol
+from uuid import UUID
+
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+
+class Role(StrEnum):
+    CUSTOMER = "customer"
+    COMPANY_DEVELOPER = "company_developer"
+    COMPLIANCE_OFFICER = "compliance_officer"
+    PARTNER_VENDOR = "partner_vendor"
+    SYSTEM_ADMIN = "system_admin"
+
+
+class Actor(BaseModel):
+    actor_id: UUID
+    role: Role
+    company_id: UUID | None = None
+    subject_id: UUID | None = None
+    partner_id: UUID | None = None
+
+
+class Purpose(StrEnum):
+    IDENTITY_CHECK = "identity_check"
+    HOME_DELIVERY = "home_delivery"
+    PROMO_SMS = "promo_sms"
+
+
+class Category(StrEnum):
+    PUBLIC = "Public"
+    INTERNAL = "Internal"
+    CONFIDENTIAL = "Confidential"
+    RESTRICTED = "Restricted"
+
+
+class ConsentState(BaseModel):
+    granted: bool
+    notice_version: str
+    updated_at: datetime
+
+
+class ConsentChange(BaseModel):
+    event_id: UUID
+    company_id: UUID
+    subject_id: UUID
+    purpose: Purpose
+    granted: bool
+    notice_version: str
+    occurred_at: datetime
+
+
+class ScanFinding(BaseModel):
+    id: UUID
+    company_id: UUID
+    column_label: str
+    column_type: str
+    indicators: tuple[str, ...]
+    suggested_category: Category
+    reviewed_category: Category | None = None
+
+
+class RecordRef(BaseModel):
+    company_id: UUID
+    subject_id: UUID
+    record_id: UUID
+    version: int
+
+
+class CorrectionDecision(BaseModel):
+    subject_id: UUID
+    status: Literal["pending", "approved", "refused"]
+    refusal_reason: str | None = None
+    corrected_at: datetime | None = None
+
+
+class Recipient(BaseModel):
+    partner_id: UUID
+    name: str
+
+
+class PartnerNotice(BaseModel):
+    action_id: UUID
+    company_id: UUID
+    subject_id: UUID
+    partner_id: UUID
+    action_type: Literal["correction", "deletion"]
+
+
+class SubscriptionStatus(BaseModel):
+    paid: bool
+    sandbox: bool
+    plan: str | None = None
+
+
+class CatalogConsent(Protocol):
+    def read_scan_finding(self, company_id: UUID, finding_id: UUID) -> ScanFinding | None: ...
+    def review_scan_finding(
+        self, actor: Actor, finding_id: UUID, category: Category
+    ) -> ScanFinding: ...
+    def get_consent(
+        self, company_id: UUID, subject_id: UUID, purpose: Purpose
+    ) -> ConsentState | None: ...
+
+
+class StorageRetention(Protocol):
+    def append_consent_receipt(self, main_session: Session, change: ConsentChange) -> None: ...
+    def enqueue_restricted_sync(self, main_session: Session, record_ref: RecordRef) -> None: ...
+
+
+class SecureAccess(Protocol):
+    def store_token(self, actor: Actor, record: RecordRef, purpose: str, value: str) -> str: ...
+    def resolve_token(self, actor: Actor, record: RecordRef, purpose: str, token: str) -> str: ...
+    def replace_token(self, actor: Actor, record: RecordRef, token: str, value: str) -> str: ...
+    def delete_subject_tokens(self, company_id: UUID, subject_id: UUID, action_id: UUID) -> None: ...
+
+
+class PartnersCorrections(Protocol):
+    def get_correction_decision(
+        self, company_id: UUID, request_id: UUID
+    ) -> CorrectionDecision | None: ...
+    def get_recipients(self, company_id: UUID, subject_id: UUID) -> list[Recipient]: ...
+    def enqueue_partner_notice(self, main_session: Session, notice: PartnerNotice) -> None: ...
+    def partner_acknowledged(self, notice: PartnerNotice) -> bool: ...
+    def get_subscription_status(self, company_id: UUID) -> SubscriptionStatus: ...
+
+
+class SubjectErasure(Protocol):
+    def __call__(
+        self, main_session: Session, company_id: UUID, subject_id: UUID, action_id: UUID
+    ) -> None: ...
+
+
+@dataclass
+class Services:
+    catalog_consent: CatalogConsent | None = None
+    storage_retention: StorageRetention | None = None
+    secure_access: SecureAccess | None = None
+    partner_corrections: PartnersCorrections | None = None
+    erasure_cleanups: dict[str, SubjectErasure] = field(default_factory=dict)
+
+
+
+
+
+18	0003_coursework.py	backend/migrations/main/versions/0003_coursework.py
+"""Add catalog, secure access, and partner workflows."""
+
+import sqlalchemy as sa
+from alembic import op
+
+revision = "main_coursework_0003"
+down_revision = "main_storage_0002"
+branch_labels = None
+depends_on = None
+
+
+def upgrade():
+    op.add_column('subjects', sa.Column('address', sa.String(length=240), nullable=True))
+    op.add_column('storage_records', sa.Column('updated_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False))
+    op.create_table('catalog_demo_records',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('national_id', sa.String(length=17), nullable=False),
+    sa.Column('mobile', sa.String(length=16), nullable=False),
+    sa.Column('diagnosis', sa.String(length=80), nullable=False),
+    sa.Column('bank_account', sa.String(length=35), nullable=False),
+    sa.Column('public_title', sa.String(length=80), nullable=False),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_table('partner_payment_events',
+    sa.Column('id', sa.String(length=100), nullable=False),
+    sa.Column('occurred_at', sa.DateTime(timezone=True), nullable=False),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_table('catalog_company_applications',
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('trade_license', sa.String(length=100), nullable=False),
+    sa.Column('registration_number', sa.String(length=35), nullable=False),
+    sa.Column('officer_email', sa.String(length=254), nullable=False),
+    sa.Column('state', sa.String(length=16), nullable=False),
+    sa.Column('approved_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('approved_by', sa.Uuid(), nullable=True),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.PrimaryKeyConstraint('company_id')
+    )
+    op.create_index(op.f('ix_catalog_company_applications_state'), 'catalog_company_applications', ['state'], unique=False)
+    op.create_table('catalog_findings',
+    sa.Column('id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('source', sa.String(length=260), nullable=False),
+    sa.Column('column_label', sa.String(length=128), nullable=False),
+    sa.Column('column_type', sa.String(length=128), nullable=False),
+    sa.Column('indicators', sa.JSON(), nullable=False),
+    sa.Column('suggested_category', sa.String(length=16), nullable=False),
+    sa.Column('reviewed_category', sa.String(length=16), nullable=True),
+    sa.Column('reviewed_by', sa.Uuid(), nullable=True),
+    sa.Column('reviewed_at', sa.DateTime(timezone=True), nullable=True),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('company_id', 'source', 'column_label')
+    )
+    op.create_index(op.f('ix_catalog_findings_company_id'), 'catalog_findings', ['company_id'], unique=False)
+    op.create_table('partner_checkout_attempts',
+    sa.Column('id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('plan', sa.String(length=16), nullable=False),
+    sa.Column('price_id', sa.String(length=80), nullable=False),
+    sa.Column('session_id', sa.String(length=120), nullable=True),
+    sa.Column('stripe_subscription', sa.String(length=80), nullable=True),
+    sa.Column('started_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('current_payment', sa.Boolean(), nullable=False),
+    sa.Column('access_until', sa.DateTime(timezone=True), nullable=True),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('session_id'),
+    sa.UniqueConstraint('stripe_subscription')
+    )
+    op.create_index(op.f('ix_partner_checkout_attempts_company_id'), 'partner_checkout_attempts', ['company_id'], unique=False)
+    op.create_table('partner_directory',
+    sa.Column('id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('name', sa.String(length=120), nullable=False),
+    sa.Column('state', sa.String(length=16), nullable=False),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_partner_directory_company_id'), 'partner_directory', ['company_id'], unique=False)
+    op.create_table('secure_api_keys',
+    sa.Column('id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('digest', sa.String(length=64), nullable=False),
+    sa.Column('hint', sa.String(length=16), nullable=False),
+    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('revoked_at', sa.DateTime(timezone=True), nullable=True),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('digest')
+    )
+    op.create_index(op.f('ix_secure_api_keys_company_id'), 'secure_api_keys', ['company_id'], unique=False)
+    op.create_table('catalog_accounts',
+    sa.Column('id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=True),
+    sa.Column('subject_id', sa.Uuid(), nullable=True),
+    sa.Column('email', sa.String(length=254), nullable=False),
+    sa.Column('phone', sa.String(length=20), nullable=False),
+    sa.Column('password_hash', sa.String(length=180), nullable=False),
+    sa.Column('role', sa.String(length=32), nullable=False),
+    sa.Column('identity_nonce', sa.LargeBinary(), nullable=True),
+    sa.Column('identity_ciphertext', sa.LargeBinary(), nullable=True),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.ForeignKeyConstraint(['subject_id'], ['subjects.id'], ),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('email')
+    )
+    op.create_index(op.f('ix_catalog_accounts_subject_id'), 'catalog_accounts', ['subject_id'], unique=False)
+    op.create_table('catalog_consents',
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('subject_id', sa.Uuid(), nullable=False),
+    sa.Column('purpose', sa.String(length=32), nullable=False),
+    sa.Column('granted', sa.Boolean(), nullable=False),
+    sa.Column('notice_version', sa.String(length=32), nullable=False),
+    sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.ForeignKeyConstraint(['subject_id'], ['subjects.id'], ),
+    sa.PrimaryKeyConstraint('company_id', 'subject_id', 'purpose')
+    )
+    op.create_table('catalog_disputes',
+    sa.Column('correction_id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('subject_id', sa.Uuid(), nullable=False),
+    sa.Column('reason', sa.Text(), nullable=False),
+    sa.Column('requested_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('authority_requested', sa.Boolean(), nullable=False),
+    sa.Column('authority_reference', sa.String(length=120), nullable=True),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.ForeignKeyConstraint(['subject_id'], ['subjects.id'], ),
+    sa.PrimaryKeyConstraint('correction_id')
+    )
+    op.create_index(op.f('ix_catalog_disputes_company_id'), 'catalog_disputes', ['company_id'], unique=False)
+    op.create_index(op.f('ix_catalog_disputes_subject_id'), 'catalog_disputes', ['subject_id'], unique=False)
+    op.create_table('partner_corrections',
+    sa.Column('id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('subject_id', sa.Uuid(), nullable=False),
+    sa.Column('field', sa.String(length=24), nullable=False),
+    sa.Column('status', sa.String(length=16), nullable=False),
+    sa.Column('requested_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('document_kind', sa.String(length=12), nullable=False),
+    sa.Column('document_nonce', sa.LargeBinary(), nullable=False),
+    sa.Column('document_ciphertext', sa.LargeBinary(), nullable=False),
+    sa.Column('proposed_value', sa.String(length=240), nullable=False),
+    sa.Column('reviewed_by', sa.Uuid(), nullable=True),
+    sa.Column('refusal_reason', sa.Text(), nullable=True),
+    sa.Column('corrected_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('customer_notified_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('reporting_reference', sa.String(length=120), nullable=True),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.ForeignKeyConstraint(['subject_id'], ['subjects.id'], ),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_partner_corrections_company_id'), 'partner_corrections', ['company_id'], unique=False)
+    op.create_index(op.f('ix_partner_corrections_subject_id'), 'partner_corrections', ['subject_id'], unique=False)
+    op.create_table('partner_disclosures',
+    sa.Column('id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('subject_id', sa.Uuid(), nullable=False),
+    sa.Column('partner_id', sa.Uuid(), nullable=False),
+    sa.Column('purpose', sa.String(length=32), nullable=False),
+    sa.Column('shared_at', sa.DateTime(timezone=True), nullable=False),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.ForeignKeyConstraint(['partner_id'], ['partner_directory.id'], ),
+    sa.ForeignKeyConstraint(['subject_id'], ['subjects.id'], ),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_partner_disclosures_company_id'), 'partner_disclosures', ['company_id'], unique=False)
+    op.create_index(op.f('ix_partner_disclosures_partner_id'), 'partner_disclosures', ['partner_id'], unique=False)
+    op.create_index(op.f('ix_partner_disclosures_subject_id'), 'partner_disclosures', ['subject_id'], unique=False)
+    op.create_table('partner_notices',
+    sa.Column('action_id', sa.Uuid(), nullable=False),
+    sa.Column('partner_id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('subject_id', sa.Uuid(), nullable=False),
+    sa.Column('action_type', sa.String(length=16), nullable=False),
+    sa.Column('delivered_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('acknowledged_at', sa.DateTime(timezone=True), nullable=True),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.ForeignKeyConstraint(['partner_id'], ['partner_directory.id'], ),
+    sa.ForeignKeyConstraint(['subject_id'], ['subjects.id'], ),
+    sa.PrimaryKeyConstraint('action_id', 'partner_id')
+    )
+    op.create_index(op.f('ix_partner_notices_company_id'), 'partner_notices', ['company_id'], unique=False)
+    op.create_index(op.f('ix_partner_notices_subject_id'), 'partner_notices', ['subject_id'], unique=False)
+    op.create_table('secure_export_requests',
+    sa.Column('id', sa.Uuid(), nullable=False),
+    sa.Column('company_id', sa.Uuid(), nullable=False),
+    sa.Column('subject_id', sa.Uuid(), nullable=False),
+    sa.Column('state', sa.String(length=16), nullable=False),
+    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('reviewed_at', sa.DateTime(timezone=True), nullable=True),
+    sa.ForeignKeyConstraint(['company_id'], ['companies.id'], ),
+    sa.ForeignKeyConstraint(['subject_id'], ['subjects.id'], ),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index(op.f('ix_secure_export_requests_company_id'), 'secure_export_requests', ['company_id'], unique=False)
+    op.create_index(op.f('ix_secure_export_requests_subject_id'), 'secure_export_requests', ['subject_id'], unique=False)
+
+
+def downgrade():
+    op.drop_table('secure_export_requests')
+    op.drop_table('partner_notices')
+    op.drop_table('partner_disclosures')
+    op.drop_table('partner_corrections')
+    op.drop_table('catalog_disputes')
+    op.drop_table('catalog_consents')
+    op.drop_table('catalog_accounts')
+    op.drop_table('secure_api_keys')
+    op.drop_table('partner_directory')
+    op.drop_table('partner_checkout_attempts')
+    op.drop_table('catalog_findings')
+    op.drop_table('catalog_company_applications')
+    op.drop_table('partner_payment_events')
+    op.drop_table('catalog_demo_records')
+    op.drop_column('storage_records', 'updated_at')
+    op.drop_column('subjects', 'address')
+
+
+
+
+
+
+
+
+
+
+19	test_modules.py	backend/tests/test_modules.py
+import hashlib
+import hmac
+import io
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+from PIL import Image
+from sqlalchemy import select
+
+from app.core.config import settings
+from app.core.db import sessions
+from app.core.demo import COMPANY_ID, DEMO_PARTNER_ID, SUBJECT_ID
+from app.features.partner_corrections import billing
+from app.features.partner_corrections.models import Checkout
+from app.features.secure_access.models import VaultToken
+from app.features.storage_retention.models import LinkedRecord
+from app.features.storage_retention.retention import execute_erasure, work_retention
+from app.features.storage_retention.services import sync_due
+
+API = "/api/v1"
+CATALOG = API + "/catalog-consent"
+STORAGE = API + "/storage-retention"
+PARTNERS = API + "/partner-corrections"
+SECURE = API + "/secure-access"
+SUBJECT = str(SUBJECT_ID)
+
+
+def assume(client, role):
+    assert client.post(API + "/session/demo/" + role).status_code == 200
+
+
+def action(result, expected=200):
+    assert result.status_code == expected, result.text[:600]
+    return result.json() if result.content and result.headers.get("content-type", "").startswith("application/json") else result
+
+
+def evidence():
+    output = io.BytesIO()
+    Image.new("RGB", (40, 20), "white").save(output, "PNG")
+    return {"evidence": ("synthetic.png", output.getvalue(), "image/png")}
+
+
+def test_registration_requires_single_use_otp(project_demo):
+    client, _ = project_demo
+    body = {
+        "kind": "customer", "name": "Demo New Customer", "phone": "+8801700000042",
+        "email": f"{uuid4()}@example.test", "password": "local-demo-password", "nid": "1000000042",
+    }
+    action(client.post(API + "/session/register", json=body), 201)
+    auth = {"email": body["email"], "password": body["password"]}
+    challenge = action(client.post(API + "/session/login", json=auth))
+    verification = {"challenge": challenge["challenge"], "code": challenge["demo_code"]}
+    session = action(client.post(API + "/session/verify", json=verification))
+    assert session["role"] == "customer" and session["subject_id"] != SUBJECT
+    assert client.post(API + "/session/verify", json=verification).status_code == 401
+
+
+def test_modules_share_consent_records_vault_and_partner_receipts(project_demo):
+    client, services = project_demo
+    assume(client, "customer")
+    for purpose in ("promo_sms", "home_delivery"):
+        action(client.put(CATALOG + "/permissions/" + purpose, json={"granted": True}))
+    assume(client, "compliance_officer")
+    action(client.post(PARTNERS + f"/partners/{DEMO_PARTNER_ID}/share",
+                       json={"subject_id": SUBJECT, "purpose": "home_delivery"}), 201)
+    assume(client, "partner_vendor")
+    assert action(client.get(PARTNERS + "/disclosures"))[0]["shared_fields"]["name"] == "Demo Customer"
+    assume(client, "compliance_officer")
+    action(client.put(PARTNERS + f"/partners/{DEMO_PARTNER_ID}", json={"state": "blocked"}))
+    assert client.post(PARTNERS + f"/partners/{DEMO_PARTNER_ID}/share",
+                       json={"subject_id": SUBJECT, "purpose": "home_delivery"}).status_code == 409
+    record = action(client.post(STORAGE + "/records", json={
+        "label": "Synthetic linked profile", "subject_id": SUBJECT,
+        "fields": {"address": {"kind": "restricted", "value": "Demo original address"}},
+    }), 201)
+    id_path = record["id"]
+    result = action(client.post(SECURE + f"/vault/{id_path}", json={
+        "field": "national_id", "purpose": "identity_check", "value": "1000000042",
+    }), 201)
+    assert result["token"].startswith("tkn_") and len(result["token"]) == 26
+    action(client.post(SECURE + f"/vault/{id_path}", json={
+        "field": "address", "purpose": "home_delivery", "value": "Demo original address",
+    }), 201)
+    assert sync_due() >= 1
+    stored = action(client.get(STORAGE + "/records"))[0]
+    assert stored["status"] == "synced"
+    invalid_update = {
+        "label": "Synthetic linked profile", "version": 3,
+        "fields": {"national_id": {"kind": "restricted", "value": "1000000042"}},
+    }
+    assert client.put(STORAGE + f"/records/{id_path}", json=invalid_update).status_code == 422
+    with sessions("dhaka")() as dhaka:
+        token = dhaka.get(VaultToken, result["token"])
+        assert token.purpose == "identity_check" and len(token.nonce) == 12 and b"1000000042" not in token.ciphertext
+
+    assume(client, "customer")
+    action(client.put(CATALOG + "/permissions/promo_sms", json={"granted": False}))
+    corrected = action(client.post(PARTNERS + "/corrections", data={
+        "field": "address", "value": "Demo corrected address", "document_kind": "nid",
+    }, files=evidence()), 201)
+    refused = action(client.post(PARTNERS + "/corrections", data={
+        "field": "name", "value": "Demo requested name", "document_kind": "passport",
+    }, files=evidence()), 201)
+    export = action(client.post(SECURE + "/exports"), 201)
+    assert export["state"] == "pending_review"
+    export_url = SECURE + "/exports/" + export["id"]
+    assert client.get(export_url + "/pdf").status_code == 409
+
+    assume(client, "compliance_officer")
+    verification = action(client.get(STORAGE + "/receipts/verification"))
+    assert verification["valid"] and verification["checked"] == 3
+    for purpose, expected in (("promo_sms", False), ("home_delivery", True)):
+        checked = action(client.post(SECURE + "/permission-preview", json={"purpose": purpose, "subject_id": SUBJECT}))
+        assert checked["allowed"] == expected
+    endpoint = PARTNERS + "/corrections/" + corrected["id"] + "/decision"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        decisions = list(pool.map(lambda _: client.put(endpoint, json={"approve": True}), range(2)))
+    assert sorted(response.status_code for response in decisions) == [200, 409]
+    resolved = next(response.json() for response in decisions if response.status_code == 200)
+    assert resolved["status"] == "approved" and len(resolved["notices"]) == 1
+    with sessions("main")() as db:
+        corrected_token = db.get(LinkedRecord, UUID(id_path)).values["address"]["value"]
+    with sessions("dhaka")() as db:
+        assert db.get(VaultToken, corrected_token).purpose == "home_delivery"
+    assert datetime.fromisoformat(resolved["notification_due_at"]) - datetime.fromisoformat(resolved["corrected_at"]) == timedelta(days=30)
+    action(client.put(PARTNERS + "/corrections/" + refused["id"] + "/decision",
+                      json={"approve": False, "refusal_reason": "Synthetic manual review refusal."}))
+    action(client.put(export_url + "/review", json={"approve": True}))
+
+    assume(client, "customer")
+    dispute = action(client.put(CATALOG + "/disputes/" + refused["id"], json={"notify_authority": True}))
+    assert dispute["status"] == "Disputed by Customer"
+    data = action(client.get(export_url + "/json"))
+    assert data["profile"]["address"] == "Demo corrected address"
+    assert data["records"][0]["fields"]["national_id"] == "1000000042"
+    assert data["recipients"][0]["name"] == "Padma Courier (demo)"
+    assert client.get(export_url + "/pdf").content.startswith(b"%PDF-")
+    erasure = action(client.post(STORAGE + "/erasures"), 201)
+
+    assume(client, "compliance_officer")
+    action(client.post(STORAGE + "/erasures/" + erasure["id"] + "/approve", json={}))
+    assert execute_erasure(UUID(erasure["id"]), services)
+    assert action(client.get(STORAGE + "/erasures"))[0]["status"] == "awaiting_partners"
+    assert action(client.get(STORAGE + "/archive"))[0]["invoice_ref"] == "DEMO-VAT-001"
+    with sessions("dhaka")() as dhaka:
+        assert dhaka.scalar(select(VaultToken).where(VaultToken.token == result["token"])) is None
+
+    assume(client, "partner_vendor")
+    notices = action(client.get(PARTNERS + "/notices"))
+    assert len(notices) == 1 and notices[0]["action_type"] == "deletion"
+    action(client.put(PARTNERS + "/notices/" + erasure["id"] + "/acknowledge"))
+    work_retention(services)
+    assume(client, "compliance_officer")
+    assert action(client.get(STORAGE + "/erasures"))[0]["status"] == "verified"
+
+
+def test_signed_sandbox_payment_unlocks_api_key(project_demo, monkeypatch):
+    client, _ = project_demo
+    assume(client, "company_developer")
+    assert client.post(SECURE + "/keys").status_code == 403
+    secret = "test-webhook-secret-used-only-in-disposable-schema"
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", secret)
+    settings.cache_clear()
+    attempt_id = uuid4()
+    with sessions("main").begin() as db:
+        db.add(Checkout(
+            id=attempt_id, company_id=COMPANY_ID, plan="startup", price_id="price_sample",
+            session_id="cs_test_sample", started_at=datetime.now(UTC), current_payment=False,
+        ))
+    subscription = {
+        "id": "sub_test_sample", "status": "active", "livemode": False,
+        "current_period_end": int((datetime.now(UTC) + timedelta(days=25)).timestamp()),
+        "metadata": {"dataghor_attempt": str(attempt_id), "dataghor_company": str(COMPANY_ID)},
+        "items": {"data": [{"price": {"id": "price_sample", "currency": "bdt",
+                                     "unit_amount": 1_500_000, "recurring": {"interval": "month"}}}]},
+    }
+    monkeypatch.setattr(billing, "gateway", lambda method, path: subscription)
+    event = {
+        "id": "evt_isolated", "object": "event", "type": "invoice.paid", "livemode": False,
+        "data": {"object": {"status": "paid", "currency": "bdt", "amount_paid": 0, "subscription": "sub_test_sample"}},
+    }
+
+    def send(key):
+        payload = json.dumps(event, separators=(",", ":"))
+        seconds = int(datetime.now(UTC).timestamp())
+        sig = hmac.new(key.encode(), f"{seconds}.{payload}".encode(), hashlib.sha256).hexdigest()
+        return client.post(PARTNERS + "/billing/webhook", content=payload,
+                           headers={"Stripe-Signature": f"t={seconds},v1={sig}"})
+
+    assert send("wrong-secret").status_code == 400
+    assert not action(send(secret))["handled"]
+    assert client.post(SECURE + "/keys").status_code == 403
+    event["data"]["object"]["amount_paid"] = 1_500_000
+    assert action(send(secret))["handled"]
+    assert action(send(secret))["duplicate"]
+    key = action(client.post(SECURE + "/keys"), 201)["key"]
+    checked = action(client.post(SECURE + "/permission-check",
+        json={"subject_id": SUBJECT, "purpose": "promo_sms"}, headers={"Authorization": "Bearer " + key}))
+    assert not checked["allowed"]
